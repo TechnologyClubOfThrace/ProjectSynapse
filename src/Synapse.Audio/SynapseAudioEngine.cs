@@ -33,6 +33,7 @@ public sealed class SynapseAudioEngine : IDisposable
     private MMDeviceEnumerator? deviceEnumerator;
     private MMDevice? selectedDevice;
     private WasapiOut? output;
+    private MixingSampleProvider? mixer;
     private SmoothGainSampleProvider? masterOutputGain;
     private MasterSafetySampleProvider? masterSafety;
     private ValidatedAudioAssets? assets;
@@ -126,7 +127,7 @@ public sealed class SynapseAudioEngine : IDisposable
                     gains.Add(new SmoothGainSampleProvider(reader.ToSampleProvider(), 0));
                 }
 
-                var mixer = new MixingSampleProvider(gains)
+                mixer = new MixingSampleProvider(gains)
                 {
                     ReadFully = true
                 };
@@ -158,14 +159,7 @@ public sealed class SynapseAudioEngine : IDisposable
         lock (stateLock)
         {
             EnsureReadyForTransport();
-            foreach (var reader in readers)
-            {
-                reader.Position = 0;
-            }
-            foreach (var gain in gains)
-            {
-                gain.Reset(0);
-            }
+            MixerCycle.Prepare(mixer!, readers, gains);
 
             output!.Play();
             state = SynapseAudioState.Playing;
@@ -378,7 +372,7 @@ public sealed class SynapseAudioEngine : IDisposable
         {
             throw new InvalidOperationException($"Cannot start audio from state {state}.");
         }
-        if (output is null || assets is null || readers.Count != 5)
+        if (output is null || mixer is null || assets is null || readers.Count != 5)
         {
             throw new InvalidOperationException("Audio engine is not fully initialized.");
         }
@@ -427,6 +421,7 @@ public sealed class SynapseAudioEngine : IDisposable
         }
         readers.Clear();
         gains.Clear();
+        mixer = null;
         selectedDevice?.Dispose();
         selectedDevice = null;
         deviceEnumerator?.Dispose();

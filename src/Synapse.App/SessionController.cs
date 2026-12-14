@@ -15,6 +15,7 @@ internal enum PresentationPhase
 internal enum AudioCommandType
 {
     Start,
+    Restart,
     Resume,
     SetLevel,
     PauseAfterFade,
@@ -115,8 +116,19 @@ internal sealed class SessionController
         {
             if (audioPositionSeconds >= audioEndSeconds - audioEndToleranceSeconds)
             {
-                commands.Add(new AudioCommand(AudioCommandType.Stop));
-                ResetState(now);
+                if (inputLevel == 0)
+                {
+                    commands.Add(new AudioCommand(AudioCommandType.Stop));
+                    ResetState(now);
+                }
+                else
+                {
+                    // Νέος μουσικός κύκλος, όχι νέα σύναψη.
+                    contactMilliseconds = 0;
+                    phase = PresentationPhase.Building;
+                    commandedLevel = ParticipationLevelMapper.ToLayerCount(inputLevel);
+                    commands.Add(new AudioCommand(AudioCommandType.Restart, commandedLevel));
+                }
             }
             return commands;
         }
