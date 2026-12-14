@@ -9,6 +9,13 @@
 *.suo
 
 # Local installation data
+beam350_profiles.json
+active-calibration.json
+/.vscode/
+/Python_DMX/
+/portable-*/
+/loop-build/
+/backup-before-loop-*/
 /local-data/
 *.db
 *.db-shm

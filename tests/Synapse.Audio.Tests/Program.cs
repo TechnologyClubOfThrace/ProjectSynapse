@@ -8,6 +8,9 @@ using Synapse.Input;
 var failures = new List<string>();
 
 Run("Five providers share one mixer clock", TestMixer, failures);
+Run("Mixer restores all five inputs after EOF", TestMixerReplay, failures);
+Run("Only continuous contact restarts the music", TestSessionLoop, failures);
+Run("DMX fades, calibration and loss of input", TestDmx, failures);
 Run("Gain ramps are frame-aligned", TestGainRamp, failures);
 Run("Master ceiling limits unsafe samples", TestMasterSafety, failures);
 Run("Audio mute can be prepared without changing transport", TestAudioMuteState, failures);
@@ -186,6 +189,90 @@ static void TestTouchSequence()
         "Stale sequence was accepted.");
     Assert(tracker.Accept(new TouchStateMessage(0, 1, 1, 0, 100)) == TouchSequenceResult.DeviceRestart,
         "Device restart was not recognized.");
+}
+
+static void TestMixerReplay()
+{
+    using var data = new MemoryStream();
+    using (var writer = new WaveFileWriter(data, new WaveFormat(44100, 16, 2)))
+        writer.WriteSamples(Enumerable.Repeat(.1f, 64).ToArray(), 0, 64);
+    var readers = Enumerable.Range(0, 5).Select(_ => new WaveFileReader(new MemoryStream(data.ToArray()))).ToArray();
+    try
+    {
+        var layers = readers.Select(r => new SmoothGainSampleProvider(r.ToSampleProvider())).ToArray();
+        var mixer = new MixingSampleProvider(layers) { ReadFully = true };
+        var buffer = new float[128];
+        for (int i = 0; i <= 20; i++)
+        {
+            MixerCycle.Prepare(mixer, readers, layers);
+            Assert(mixer.MixerInputs.Distinct().Count() == 5, "Missing inputs after rewind.");
+            foreach (var layer in layers) layer.Reset(1);
+            mixer.Read(buffer, 0, buffer.Length);
+            Assert(buffer[0] > .49f && !mixer.MixerInputs.Any(), "Silent replay or inputs not drained.");
+        }
+    }
+    finally
+    {
+        foreach (var reader in readers) reader.Dispose();
+    }
+}
+
+static void TestSessionLoop()
+{
+    foreach (var level in new[] { 0, 3, 7 })
+    {
+        var session = new SessionController();
+        session.Configure(30, 31, .01);
+        var now = DateTime.UtcNow;
+        session.SetParticipationLevel(7, now);
+        for (int i = 0; i < 121; i++) session.Tick(now = now.AddMilliseconds(250), 30);
+        Assert(session.Snapshot().TailActive, "Expected final tail.");
+        session.SetParticipationLevel(level, now);
+        var command = session.Tick(now.AddSeconds(1), 31).Single();
+        Assert(command == (level == 0 ? new AudioCommand(AudioCommandType.Stop) :
+            new AudioCommand(AudioCommandType.Restart, ParticipationLevelMapper.ToLayerCount(level))),
+            "Wrong command at end of track.");
+        Assert(session.Snapshot().ParticipationLevel == level, "Lost contact at replay.");
+    }
+}
+
+static void TestDmx()
+{
+    var channels = Enumerable.Range(1, 22).ToDictionary(i => i, _ => 255);
+    channels[1] = channels[2] = 100;
+    var motion = new
+    {
+        enabled = true, calibrated = true,
+        @base = new { pan = 100, tilt = 110 }, center = new { pan = 100, tilt = 100 },
+        top = new { pan = 100, tilt = 90 },
+        limits = new { panMin = 100, panMax = 100, tiltMin = 90, tiltMax = 110 }
+    };
+    var units = new Dictionary<int, object> { [1] = new { channels, motion }, [23] = new { channels } };
+    string Profile() => System.Text.Json.JsonSerializer.Serialize(new
+    {
+        last_profile = "test", profiles = new { test = new { units } }
+    });
+    var scene = new BeamScene(Profile());
+    Assert(scene.CalibratedCount == 1, "Uncalibrated fixture must remain static.");
+    var frame = new byte[513];
+    var gains = new double[2];
+    foreach (var mode in Enum.GetValues<BeamMode>())
+    {
+        var show = new BeamShow(2);
+        show.Update(gains, 0, 6, true, mode);
+        Assert(gains.All(x => x == 0), "Light before level seven.");
+        show.Update(gains, 100, 7, true, mode);
+        show.Update(gains, 3100, 7, true, mode);
+        scene.Render(frame, gains);
+        scene.ApplyMotion(frame, [1, 1]);
+        Assert(frame[2] == 90 && frame[24] == 100 && frame[5] > 0 &&
+            frame[17] == 0 && frame[18] == 0, "Invalid DMX output.");
+        show.Update(gains, 3200, 7, false, mode);
+        scene.Render(frame, gains);
+        Assert(frame[5] == 0 && frame[6] == 0, "No blackout on signal loss.");
+    }
+    channels[2] = 101;
+    Assert(new BeamScene(Profile()).CalibratedCount == 0, "Inconsistent center accepted.");
 }
 
 static void TestInputLoss()

@@ -4,7 +4,7 @@ using Synapse.Input;
 
 namespace Synapse.App;
 
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
     private static readonly Color WindowBackground = Color.FromArgb(7, 17, 13);
     private static readonly Color CardBackground = Color.FromArgb(15, 29, 23);
@@ -138,7 +138,7 @@ internal sealed class MainForm : Form
 
     private void InitializeWindow()
     {
-        Text = "Synapse";
+        Text = "Synapse V2_DMX • Φωτιστικά σενάρια";
         StartPosition = FormStartPosition.CenterScreen;
         Size = new Size(1366, 768);
         MinimumSize = new Size(1100, 700);
@@ -176,7 +176,10 @@ internal sealed class MainForm : Form
         resetButton = new ToolStripButton("Επαναφορά") { Enabled = false, ForeColor = PrimaryText };
         resetButton.Alignment = ToolStripItemAlignment.Right;
         resetButton.Click += async (_, _) =>
+        {
+            beams?.Blackout();
             await ExecuteCommandsAsync(session.Reset(DateTime.UtcNow));
+        };
         fullScreenButton = new ToolStripButton("Πλήρης οθόνη")
         {
             Alignment = ToolStripItemAlignment.Right,
@@ -226,6 +229,7 @@ internal sealed class MainForm : Form
             TextAlign = ContentAlignment.MiddleLeft
         };
         statusStrip.Items.Add(footerStatus);
+        statusStrip.Items.Add(beamStatus);
         statusStrip.Items.Add(new ToolStripStatusLabel("Synapse v2 • Dimitrios Kanatas"));
         var repositoryLink = new ToolStripStatusLabel("GitHub ↗")
         {
@@ -271,15 +275,14 @@ internal sealed class MainForm : Form
             RowCount = 3,
             ColumnCount = 1
         };
-        technicalPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 190));
-        technicalPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 230));
+        technicalPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        technicalPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 420));
         technicalPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         workspacePanel.Controls.Add(technicalPanel, 1, 0);
 
         left.Controls.Add(CreateSessionCard(), 0, 0);
         left.Controls.Add(CreateLayersCard(), 0, 1);
-        technicalPanel.Controls.Add(CreateSystemCard(), 0, 0);
-        technicalPanel.Controls.Add(CreateSimulatorCard(), 0, 1);
+        BuildTechnicalPages();
         technicalPanel.Controls.Add(CreateLogCard(), 0, 2);
         ApplyTechnicalTheme(technicalPanel);
     }
@@ -924,6 +927,7 @@ internal sealed class MainForm : Form
         uiTickInProgress = true;
         try
         {
+            UpdateBeamStatus();
             var now = DateTime.UtcNow;
             if (SerialHeartbeatPolicy.HasExpired(
                     serialConnectionExpected,
@@ -932,6 +936,7 @@ internal sealed class MainForm : Form
                     now))
             {
                 heartbeatTimedOut = true;
+                beams?.Blackout();
                 CompleteContactCycle(participationAccumulator.HandleInputLoss(now));
                 await ExecuteCommandsAsync(session.HandleInputLoss(now));
                 await StopTelemetryAsync("απώλεια heartbeat");
@@ -981,6 +986,12 @@ internal sealed class MainForm : Form
             {
                 switch (command.Type)
                 {
+                    case AudioCommandType.Restart:
+                        audioEngine.Stop();
+                        audioEngine.Start();
+                        audioEngine.SetLevel(command.Level);
+                        AddLog($"Music loop restarted. Active layers: {command.Level}");
+                        break;
                     case AudioCommandType.Start:
                         audioEngine.Start();
                         AddLog("Session started.");
@@ -1170,6 +1181,12 @@ internal sealed class MainForm : Form
 
         try
         {
+            if (beams != null && !beams.Worker.IsCompleted &&
+                string.Equals(portName, beamPort, StringComparison.OrdinalIgnoreCase))
+            {
+                AddLog("Η θύρα χρησιμοποιείται από το DMX.");
+                return;
+            }
             serialClient.Connect(portName);
             serialConnectionExpected = true;
             participationAccumulator.Reset();
@@ -1330,6 +1347,8 @@ internal sealed class MainForm : Form
             currentSynapseId ??= Guid.NewGuid();
         }
         session.SetParticipationLevel(acceptedLevel, now);
+        if (serialConnectionExpected && !isClosing && session.Snapshot().Phase != PresentationPhase.Fault)
+            beams?.Observe(acceptedLevel);
         participationAccumulator.ObserveLevel(acceptedLevel, now);
         var phase = acceptedLevel > 0
             ? "active"
@@ -1412,6 +1431,7 @@ internal sealed class MainForm : Form
 
     private async Task DisconnectSerialInputAsync()
     {
+        beams?.Stop();
         await StopTelemetryAsync("αποσύνδεση ESP32");
         serialClient.Disconnect();
         inputArmer.Reset();
@@ -1424,6 +1444,7 @@ internal sealed class MainForm : Form
 
     private void DisconnectSerialTransport()
     {
+        beams?.Stop();
         serialConnectionExpected = false;
         try
         {
@@ -1457,6 +1478,7 @@ internal sealed class MainForm : Form
 
         await ExecuteCommandsAsync(session.HandleInputLoss(DateTime.UtcNow));
         calibrationActive = true;
+        beams?.Blackout();
         calibrationButton.Enabled = false;
         inputArmer.Reset();
         touchClassifier.Reset();
@@ -1598,6 +1620,7 @@ internal sealed class MainForm : Form
 
     private void HandleFault(string title, Exception exception)
     {
+        beams?.Stop();
         session.SetFault();
         levelTrack.Enabled = false;
         prepareButton.Enabled = true;
@@ -1721,6 +1744,8 @@ internal sealed class MainForm : Form
     private void MainFormOnFormClosing(object? sender, FormClosingEventArgs e)
     {
         isClosing = true;
+        beams?.Stop();
+        beams?.Worker.Wait(900);
         uiTimer.Stop();
         audioEngine.Faulted -= AudioEngineOnFaulted;
         serialClient.MessageReceived -= SerialClientOnMessageReceived;
